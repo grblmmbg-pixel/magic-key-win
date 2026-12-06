@@ -8,6 +8,9 @@ static OVERLAY_STATE: Mutex<Option<OsdData>> = Mutex::new(None);
 static OVERLAY_HWND: Mutex<Option<isize>> = Mutex::new(None);
 
 const TIMER_HIDE: usize = 901;
+const TIMER_KEEP_TOP: usize = 902;
+const OSD_W: i32 = 260;
+const OSD_H: i32 = 100;
 
 #[derive(Clone)]
 pub struct OsdData {
@@ -27,11 +30,20 @@ unsafe extern "system" fn osd_wndproc(
             if w_param.0 == TIMER_HIDE {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_HIDE);
+                    let _ = KillTimer(Some(hwnd), TIMER_KEEP_TOP);
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            } else if w_param.0 == TIMER_KEEP_TOP {
+                unsafe {
+                    if IsWindowVisible(hwnd).as_bool() && has_visible_window_above(hwnd, None) {
+                        promote_topmost(hwnd, None);
+                    }
                 }
             }
             LRESULT(0)
         }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             unsafe {
                 let mut ps = PAINTSTRUCT::default();
@@ -185,6 +197,113 @@ unsafe extern "system" fn osd_wndproc(
     }
 }
 
+unsafe fn has_visible_window_above(hwnd: HWND, target_rect: Option<RECT>) -> bool {
+    let self_rect = match target_rect {
+        Some(r) => r,
+        None => {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r).is_err() } {
+                return false;
+            }
+            r
+        }
+    };
+
+    let mut cur = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
+    while let Ok(prev) = cur {
+        if prev.0.is_null() {
+            break;
+        }
+        if unsafe { IsWindowVisible(prev).as_bool() } {
+            let mut other_rect = RECT::default();
+            if unsafe { GetWindowRect(prev, &mut other_rect).is_ok() } {
+                let mut inter = RECT::default();
+                if unsafe { IntersectRect(&mut inter, &self_rect, &other_rect).as_bool() } {
+                    return true;
+                }
+            }
+        }
+        cur = unsafe { GetWindow(prev, GW_HWNDPREV) };
+    }
+    false
+}
+
+unsafe fn promote_topmost(hwnd: HWND, pos: Option<(i32, i32)>) {
+    let target_rect = pos.map(|(x, y)| RECT {
+        left: x,
+        top: y,
+        right: x + OSD_W,
+        bottom: y + OSD_H,
+    });
+
+    unsafe {
+        if has_visible_window_above(hwnd, target_rect) {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+            );
+        }
+
+        match pos {
+            Some((x, y)) => {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    OSD_W,
+                    OSD_H,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            None => {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+unsafe fn compute_osd_position() -> (i32, i32) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let hmon = if !fg.0.is_null() {
+            MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        };
+
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            let mon_w = work.right - work.left;
+            let x = work.left + (mon_w - OSD_W) / 2;
+            let y = work.bottom - OSD_H - 60;
+            (x, y)
+        } else {
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            ((screen_w - OSD_W) / 2, screen_h - OSD_H - 110)
+        }
+    }
+}
+
 pub fn init_overlay() -> Result<()> {
     unsafe {
         let class_name = w!("MagicKeyWinOsdClass");
@@ -196,12 +315,7 @@ pub fn init_overlay() -> Result<()> {
         };
         let _ = RegisterClassW(&wc);
 
-        let w = 240;
-        let h = 100;
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        let x = (screen_w - w) / 2;
-        let y = screen_h - h - 110; // Bottom centered
+        let (x, y) = compute_osd_position();
 
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -210,13 +324,19 @@ pub fn init_overlay() -> Result<()> {
             WS_POPUP,
             x,
             y,
-            w,
-            h,
+            OSD_W,
+            OSD_H,
             None,
             None,
             None,
             None,
         )?;
+
+        // Clip rounded window corners cleanly
+        let rgn = CreateRoundRectRgn(0, 0, OSD_W + 1, OSD_H + 1, 24, 24);
+        if !rgn.is_invalid() {
+            let _ = SetWindowRgn(hwnd, Some(rgn), false);
+        }
 
         // Layered alpha opacity
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 225, LWA_ALPHA);
@@ -258,10 +378,13 @@ fn show_osd(data: OsdData) {
         if let Some(h) = *guard {
             let hwnd = HWND(h as *mut _);
             unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, true);
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                // Reset fade timer to 1300 ms
+                let (x, y) = compute_osd_position();
+                promote_topmost(hwnd, Some((x, y)));
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = UpdateWindow(hwnd);
+                // Reset fade timer to 1300 ms and keep-top timer while visible
                 let _ = SetTimer(Some(hwnd), TIMER_HIDE, 1300, None);
+                let _ = SetTimer(Some(hwnd), TIMER_KEEP_TOP, 150, None);
             }
         }
     }
